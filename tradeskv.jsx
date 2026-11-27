@@ -15,6 +15,7 @@ import { MyIdeasPage, TodayIdeasCard, MorningIdeas } from "./features-ideas.jsx"
 import { morningLines, heatPct, HEAT_LIMIT } from "./lib/morning.js";
 import { openRisk, tradeR } from "./lib/risk.js";
 import { parseFundPaste, mergeImport } from "./lib/fundImport.js";
+import DhanDarpan from "./darpan.jsx";
 import { FundFacts, TerTag, CategoryFlows, RiskReturnMap, IpoSubscription, WatchIndex, YourAnnouncements } from "./features-invest.jsx";
 // ─── THEME & CONSTANTS ───────────────────────────────────────────────────────
 // Light/dark: accents are picked per theme for contrast (vivid on dark, deeper on light).
@@ -7514,7 +7515,11 @@ function MfPortfolio({ list, onOpenFund }) {
   const houseOf = (code) => list?.funds.find(x => x[0] === code)?.[2] || null;
   const loading = holdings.length > ready.length && evals.some(x => !x.f);
 
+  // Dhan Darpan only projects from a complete fund value
+  const mfPending = ready.length === holdings.length ? null : loading ? "Loading your fund values…" : "A holding above has no value yet. Fix it to see your projection.";
+
   return (
+    <>
     <div className="card" style={{ marginBottom: 12, paddingTop: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
         <div className="label">My fund portfolio</div>
@@ -7557,6 +7562,8 @@ function MfPortfolio({ list, onOpenFund }) {
         </>
       )}
     </div>
+    <SectionBoundary name="Dhan Darpan"><DhanDarpan mfValue={tot.value} mfPending={mfPending} onSave={_mfSync?.setDarpan} /></SectionBoundary>
+    </>
   );
 }
 
@@ -8523,11 +8530,12 @@ export default function App() {
     watchlist,
     setWatchlist,
     setMfHoldings,
+    setDarpan,
     setMfWatch,
     ideas,
     setIdeas,
   } = useSyncedAppState();
-  _mfSync = { setHoldings: setMfHoldings, setWatch: setMfWatch };
+  _mfSync = { setHoldings: setMfHoldings, setWatch: setMfWatch, setDarpan };
   const [prefill, setPrefill] = useState(null);
   const [calcSymbol, setCalcSymbol] = useState(null); // stock picked in QUAD → opens in CALC
   const [showTour, setShowTour] = useState(() => { try { return localStorage.getItem("td_tour_done") !== "1"; } catch (_) { return false; } });

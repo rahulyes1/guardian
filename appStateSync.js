@@ -26,6 +26,7 @@ const DEFAULT_SNAPSHOT = {
   mfHoldings: [],
   mfWatch: [],
   ideas: [],
+  darpan: null,
   updatedAt: null,
 };
 
@@ -105,6 +106,8 @@ function normalizeSnapshot(input, options = {}) {
     ideas: Array.isArray(source.ideas)
       ? source.ideas.map(normalizeIdea).filter(Boolean).filter((x, i, arr) => arr.findIndex((y) => y.id === x.id) === i).slice(0, IDEA_MAX)
       : [],
+    // Dhan Darpan inputs (typed by the user); null until set up
+    darpan: source.darpan && typeof source.darpan === "object" && !Array.isArray(source.darpan) ? source.darpan : null,
     updatedAt: typeof source.updatedAt === "string" && source.updatedAt
       ? source.updatedAt
       : null,
@@ -153,7 +156,7 @@ function persistLocalSnapshot(snapshot) {
   writeJson(LEGACY_KEYS.regime, normalized.regime);
   writeJson(LEGACY_KEYS.regimeSince, normalized.regimeSince);
   writeJson(LOCAL_SNAPSHOT_KEY, normalized);
-  for (const [field, key] of Object.entries(MF_KEYS)) {
+  for (const [field, key] of [...Object.entries(MF_KEYS), ["darpan", "td_darpan"]]) {
     const before = readJson(key, null);
     if (JSON.stringify(before) !== JSON.stringify(normalized[field])) {
       writeJson(key, normalized[field]);
@@ -235,6 +238,7 @@ export function useSyncedAppState() {
     if (!payload || typeof payload !== "object") return payload;
     let p = payload;
     if (!Array.isArray(p.mfHoldings)) p = { ...p, mfHoldings: snapshotRef.current.mfHoldings || [], mfWatch: snapshotRef.current.mfWatch || [] };
+    if (!p.darpan) p = { ...p, darpan: snapshotRef.current.darpan || null };
     if (!Array.isArray(p.ideas)) p = { ...p, ideas: snapshotRef.current.ideas || [] };
     return p;
   };
@@ -361,6 +365,10 @@ export function useSyncedAppState() {
 
   const setMfHoldings = useCallback((updater) => {
     updateLocalSnapshot((previous) => ({ ...previous, mfHoldings: resolveUpdater(updater, previous.mfHoldings || []) }));
+  }, [updateLocalSnapshot]);
+
+  const setDarpan = useCallback((value) => {
+    updateLocalSnapshot((previous) => ({ ...previous, darpan: value }));
   }, [updateLocalSnapshot]);
 
   const setIdeas = useCallback((updater) => {
@@ -500,6 +508,7 @@ export function useSyncedAppState() {
     setMfWatch,
     ideas: snapshot.ideas || [],
     setIdeas,
+    setDarpan,
     cloudSync,
   };
 }
