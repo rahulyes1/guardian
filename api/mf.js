@@ -233,8 +233,8 @@ export default async function handler(req, res) {
       if (r.status !== 200) return fail(502, `AMFI NAV file unavailable (${r.status || r.error})`);
       const parsed = parseAmfi(r.body);
       if (!parsed.funds.length) return fail(502, "AMFI NAV file could not be read");
-      // NAVs land ~9–11 pm IST: cache 3 h at the edge and serve the old copy while refreshing
-      res.setHeader("Cache-Control", "public, max-age=1800, s-maxage=10800, stale-while-revalidate=86400");
+      // NAVs land ~9–11 pm IST: cache 15 min at the edge so the portfolio picks them up soon
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900, stale-while-revalidate=3600");
       return res.json({ source: "amfi-navall", ...parsed });
     }
 
@@ -247,7 +247,7 @@ export default async function handler(req, res) {
       const row = lr.status === 200 ? lr.body.funds.find(f => f[0] === Number(code)) : null;
       const st = fundStats(r.body.data, row ? [row[5], row[4]] : null);
       if (!st) return fail(404, "Not enough NAV history");
-      res.setHeader("Cache-Control", "public, max-age=1800, s-maxage=10800, stale-while-revalidate=86400");
+      res.setHeader("Cache-Control", "public, max-age=300, s-maxage=900, stale-while-revalidate=3600");
       const daily = (hist, latest) => {
         const all = hist.map(x => [dmyDate(x.date), parseFloat(x.nav)]).filter(([d, v]) => d && v > 0).sort((a, b) => (a[0] < b[0] ? -1 : 1));
         if (latest && latest[0] > (all[all.length - 1]?.[0] || "")) all.push(latest);

@@ -16,6 +16,7 @@ import { morningLines, heatPct, HEAT_LIMIT } from "./lib/morning.js";
 import { openRisk, tradeR } from "./lib/risk.js";
 import { parseFundPaste, mergeImport } from "./lib/fundImport.js";
 import DhanDarpan from "./darpan.jsx";
+import { withLatest, navMove, newestDate, summarise, sortRows } from "./lib/portfolioView.js";
 import { FundFacts, TerTag, CategoryFlows, RiskReturnMap, IpoSubscription, WatchIndex, YourAnnouncements } from "./features-invest.jsx";
 // ─── THEME & CONSTANTS ───────────────────────────────────────────────────────
 // Light/dark: accents are picked per theme for contrast (vivid on dark, deeper on light).
@@ -6781,8 +6782,12 @@ function tradeMarks(trades, symbol) {
 // ─── BOTTOM NAV ──────────────────────────────────────────────────────────────
 // ─── MUTUAL FUNDS (AMFI daily NAVs + mfapi.in history) ───────────────────────
 let _mfListP = null;
-function loadMfList() {
-  return (_mfListP ||= fetch("/api/mf?type=list").then(r => (r.ok ? r.json() : Promise.reject(new Error("Fund list unavailable")))).catch(e => { _mfListP = null; throw e; }));
+const fetchMf = (url, force, message) => fetch(url, force ? { cache: "no-cache" } : undefined).then(r => (r.ok ? r.json() : Promise.reject(new Error(message))));
+function loadMfList(force) {
+  if (!force && _mfListP) return _mfListP;
+  const old = _mfListP;
+  const p = fetchMf("/api/mf?type=list", force, "Fund list unavailable").catch(e => { if (_mfListP === p) _mfListP = old; throw e; });
+  return (_mfListP = p);
 }
 const _mfFund = new Map();
 function loadMfFund(code) {
@@ -7429,9 +7434,51 @@ function useMfHoldings() {
   return [h, save];
 }
 const _mfFull = new Map();
-function loadMfFull(code) {
-  if (!_mfFull.has(code)) _mfFull.set(code, fetch(`/api/mf?type=fund&code=${code}&full=1`).then(r => (r.ok ? r.json() : Promise.reject(new Error("NAV history unavailable")))).catch(e => { _mfFull.delete(code); throw e; }));
-  return _mfFull.get(code);
+function loadMfFull(code, force) {
+  const old = _mfFull.get(code);
+  if (!force && old) return old;
+  const p = fetchMf(`/api/mf?type=fund&code=${code}&full=1`, force, "NAV history unavailable").catch(e => { if (_mfFull.get(code) === p) { if (old) _mfFull.set(code, old); else _mfFull.delete(code); } throw e; });
+  _mfFull.set(code, p);
+  return p;
+}
+const MF_STALE_MS = 5 * 60e3, MF_POLL_MS = 15 * 60e3;
+let _mfCheckedAt = 0;
+/** NAVs for the funds you hold. Re-checks on opening, on coming back, every 15 minutes while visible, and on Refresh. */
+function useMfNavs(codes) {
+  const [full, setFull] = useState({});
+  const [latest, setLatest] = useState(null);
+  const [status, setStatus] = useState({ busy: false, failed: 0, at: _mfCheckedAt });
+  const key = [...new Set(codes)].join(",");
+  const alive = useRef(true), busy = useRef(false);
+  const refresh = useRef(null);
+  refresh.current = async () => {
+    if (busy.current || !key) return;
+    busy.current = true;
+    setStatus(x => ({ ...x, busy: true }));
+    const list = await loadMfList(true).catch(() => null);
+    const results = await Promise.all(key.split(",").map(Number).map(code => loadMfFull(code, true).then(f => ({ code, f }), e => ({ code, error: e.message }))));
+    busy.current = false;
+    const failed = results.filter(r => r.error).length + (list ? 0 : 1);
+    if (failed <= results.length) _mfCheckedAt = Date.now();
+    if (!alive.current) return;
+    if (list) setLatest(list);
+    // a fund that failed keeps the values already on screen
+    setFull(x => results.reduce((next, r) => ({ ...next, [r.code]: r.f || (next[r.code]?.navs ? next[r.code] : { error: r.error }) }), x));
+    setStatus({ busy: false, failed, at: _mfCheckedAt });
+  };
+  useEffect(() => {
+    alive.current = true;
+    for (const code of key ? key.split(",").map(Number) : []) loadMfFull(code).then(f => alive.current && setFull(x => ({ ...x, [code]: x[code]?.navs ? x[code] : f }))).catch(e => alive.current && setFull(x => (x[code] ? x : { ...x, [code]: { error: e.message } })));
+    loadMfList().then(l => alive.current && setLatest(x => x || l)).catch(() => {});
+    if (Date.now() - _mfCheckedAt > MF_STALE_MS) refresh.current();
+    const onBack = () => { if (document.visibilityState === "visible" && Date.now() - _mfCheckedAt > MF_STALE_MS) refresh.current(); };
+    const timer = setInterval(onBack, MF_POLL_MS);
+    document.addEventListener("visibilitychange", onBack);
+    window.addEventListener("focus", onBack);
+    window.addEventListener("pageshow", onBack);
+    return () => { alive.current = false; clearInterval(timer); document.removeEventListener("visibilitychange", onBack); window.removeEventListener("focus", onBack); window.removeEventListener("pageshow", onBack); };
+  }, [key]);
+  return { full, latest, status, refresh: () => refresh.current() };
 }
 /** First NAV on or after a date (purchases settle at that day's NAV). */
 function navOnOrAfter(navs, day) {
@@ -7496,21 +7543,27 @@ function navCorr(a, b) {
 
 function MfPortfolio({ list, onOpenFund }) {
   const [holdings, save] = useMfHoldings();
-  const [full, setFull] = useState({});
+  const [sort, setSort] = useState("value");
+  const [openId, setOpenId] = useState(null);
   const [adding, setAdding] = useState(false);
   const [pasting, setPasting] = useState(false);
   const [editId, setEditId] = useState(null);
-  useEffect(() => {
-    let alive = true;
-    for (const h of holdings) if (!full[h.code]) loadMfFull(h.code).then(f => alive && setFull(x => ({ ...x, [h.code]: f }))).catch(e => alive && setFull(x => ({ ...x, [h.code]: { error: e.message } })));
-    return () => { alive = false; };
-  }, [holdings.map(h => h.code).join(",")]);
-  const evals = holdings.map(h => ({ h, f: full[h.code], e: full[h.code]?.navs ? evalHolding(h, full[h.code]) : null }));
+  const { full, latest, status, refresh } = useMfNavs(holdings.map(h => h.code));
+  const rowOf = (code) => (latest || list)?.funds.find(x => x[0] === code);
+  const evals = holdings.map(h => {
+    const f = full[h.code], navs = f?.navs ? withLatest(f.navs, rowOf(h.code)) : null;
+    return { h, f, e: navs ? evalHolding(h, { ...f, navs }) : null, move: navMove(navs) };
+  });
   const ready = evals.filter(x => x.e && !x.e.error);
-  const tot = ready.reduce((a, { e }) => ({ value: a.value + e.value, invested: a.invested + e.invested, day: a.day + e.dayChg }), { value: 0, invested: 0, day: 0 });
+  const tot = ready.reduce((a, { e }) => ({ value: a.value + e.value, invested: a.invested + e.invested }), { value: 0, invested: 0 });
   const allFlows = ready.flatMap(({ e }) => e.flows);
   const lastDay = ready.map(({ e }) => e.date).sort().pop();
   const totX = lastDay ? xirr([...allFlows, [Date.parse(lastDay + "T00:00:00Z"), tot.value]]) : null;
+  const rows = evals.map(x => ({ ...x, id: x.h.id, name: x.h.name, ...(x.e && !x.e.error ? { value: x.e.value, invested: x.e.invested, dayChg: x.e.dayChg, dayPct: x.move.pct, date: x.e.date } : {}) }));
+  const newest = newestDate([(latest || list)?.date, ...ready.map(({ e }) => e.date)]);
+  const day = summarise(rows.filter(r => r.date), newest);
+  const signed = (v) => `${v > 0 ? "+" : v < 0 ? "−" : ""}${formatINR(Math.round(Math.abs(v)))}`;
+  const short = (name) => name.replace(/\s+Fund$/i, "");
   const catOf = (code) => { const f = list?.funds.find(x => x[0] === code); return f ? list.cats[f[3]] : null; };
   const houseOf = (code) => list?.funds.find(x => x[0] === code)?.[2] || null;
   const loading = holdings.length > ready.length && evals.some(x => !x.f);
@@ -7523,7 +7576,7 @@ function MfPortfolio({ list, onOpenFund }) {
     <div className="card" style={{ marginBottom: 12, paddingTop: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
         <div className="label">My fund portfolio</div>
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end", whiteSpace: "nowrap" }}>
           <button className="chip chip-sm" onClick={() => { setPasting(v => !v); setAdding(false); setEditId(null); }}>{pasting ? "Close" : "Paste import"}</button>
           <button className="chip chip-sm" onClick={() => { setAdding(v => !v); setPasting(false); setEditId(null); }}>{adding ? "Close" : "+ Add holding"}</button>
         </div>
@@ -7533,30 +7586,73 @@ function MfPortfolio({ list, onOpenFund }) {
       {!holdings.length && !adding && <div style={{ fontSize: 12, color: "var(--text3)", padding: "8px 0", lineHeight: 1.5 }}>Add the funds you own — units from your statement, a lump sum, or a monthly SIP — to see their value, returns, mix and overlap. Saved and backed up like your trades.</div>}
       {holdings.length > 0 && (
         <>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, margin: "10px 0" }}>
-            <div><div style={{ fontSize: 10, color: "var(--text3)" }}>VALUE</div><div style={{ fontFamily: "var(--mono)", fontSize: 20, fontWeight: 700 }}>{formatINR(Math.round(tot.value))}</div>
-              <div style={{ fontSize: 11, color: pctCol(tot.day) }}>{tot.day >= 0 ? "+" : ""}{formatINR(Math.round(tot.day))} today{lastDay ? ` · NAV ${mqFmtDate(lastDay)}` : ""}</div></div>
-            <div><div style={{ fontSize: 10, color: "var(--text3)" }}>GAIN</div><div style={{ fontFamily: "var(--mono)", fontSize: 16, fontWeight: 700, color: pctCol(tot.value - tot.invested) }}>{tot.value - tot.invested >= 0 ? "+" : ""}{formatINR(Math.round(tot.value - tot.invested))}</div>
-              <div style={{ fontSize: 11, color: "var(--text2)" }}>on {formatINR(Math.round(tot.invested))}{tot.invested ? ` (${pctTxt(((tot.value / tot.invested) - 1) * 100)})` : ""}{totX != null ? ` · XIRR ${pctTxt(totX)}` : ""}</div></div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, margin: "10px 0 8px" }}>
+            <div><div style={{ fontSize: 10, color: "var(--text3)" }}>VALUE</div><div style={{ fontFamily: "var(--mono)", fontSize: 20, fontWeight: 700 }}>{ready.length ? formatINR(Math.round(tot.value)) : "…"}</div>
+              <div style={{ fontSize: 11, color: "var(--text2)" }}>invested {formatINR(Math.round(tot.invested))}</div></div>
+            <div><div style={{ fontSize: 10, color: "var(--text3)" }}>TOTAL GAIN</div><div style={{ fontFamily: "var(--mono)", fontSize: 16, fontWeight: 700, color: pctCol(tot.value - tot.invested) }}>{signed(tot.value - tot.invested)}</div>
+              <div style={{ fontSize: 11, color: "var(--text2)" }}>{tot.invested ? pctTxt(((tot.value / tot.invested) - 1) * 100) : ""}{totX != null ? ` · XIRR ${pctTxt(totX)}` : ""}</div></div>
           </div>
-          {loading && <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 6 }}>Loading NAV histories…</div>}
-          {evals.map(({ h, f, e }) => (
-            <div key={h.id} style={{ borderTop: "1px solid var(--border)", padding: "8px 0" }}>
-              <div style={{ display: "flex", gap: 8, alignItems: "baseline" }}>
-                <button onClick={() => onOpenFund(h.code)} style={{ flex: 1, minWidth: 0, textAlign: "left", background: "none", border: "none", padding: 0, color: "var(--text)", cursor: "pointer", fontSize: 12.5, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{h.name}</button>
-                <span style={{ fontFamily: "var(--mono)", fontSize: 12 }}>{e && !e.error ? formatINR(Math.round(e.value)) : f?.error ? "—" : "…"}</span>
-              </div>
-              <div style={{ display: "flex", gap: 8, fontSize: 10.5, color: "var(--text3)", marginTop: 2, flexWrap: "wrap", alignItems: "center" }}>
-                <span>{h.kind === "sip" ? `SIP ₹${(+h.amount).toLocaleString("en-IN")}/mo since ${mqFmtDate(h.date)} ${h.date.slice(0, 4)}` : h.kind === "lump" ? `₹${(+h.amount).toLocaleString("en-IN")} on ${mqFmtDate(h.date)} ${h.date.slice(0, 4)}` : `${(+h.units).toLocaleString("en-IN", { maximumFractionDigits: 3 })} units`}</span>
-                {e && !e.error && <span style={{ color: pctCol(e.value - e.invested) }}>{e.invested ? pctTxt(((e.value / e.invested) - 1) * 100) : ""}{e.xirr != null ? ` · XIRR ${pctTxt(e.xirr)}` : ""}</span>}
-                {(e?.error || f?.error) && <span style={{ color: C.warn }}>{e?.error || f.error}</span>}
-                <span style={{ flex: 1 }} />
-                <button className="chip chip-sm" onClick={() => setEditId(editId === h.id ? null : h.id)}>{editId === h.id ? "Close" : "Edit"}</button>
-              </div>
-              {editId === h.id && <MfHoldingForm list={list} initial={h} onSave={(nh) => { save(holdings.map(x => (x.id === h.id ? { ...nh, id: h.id } : x))); setEditId(null); }}
-                onDelete={() => { if (confirm(`Remove ${h.name} from your portfolio?`)) { save(holdings.filter(x => x.id !== h.id)); setEditId(null); } }} />}
+          {day.count > 0 && (
+            <div style={{ border: "1px solid var(--border)", borderRadius: 10, padding: "8px 10px", marginBottom: 8, fontSize: 11.5, lineHeight: 1.6 }}>
+              <div>Latest NAV change ({mqFmtDate(newest)}): <b style={{ color: pctCol(day.change) }}>{signed(day.change)} ({pctTxt(day.pct, 2)})</b></div>
+              {day.count < ready.length && <div style={{ color: C.warn }}>Covers {day.count} of {ready.length} holdings. The rest have an older NAV.</div>}
+              {day.best && <div style={{ color: "var(--text2)" }}>▲ Top: {short(day.best.name)} <span style={{ color: pctCol(day.best.dayPct) }}>{pctTxt(day.best.dayPct, 2)}</span></div>}
+              {day.worst && <div style={{ color: "var(--text2)" }}>▼ Weakest: {short(day.worst.name)} <span style={{ color: pctCol(day.worst.dayPct) }}>{pctTxt(day.worst.dayPct, 2)}</span></div>}
             </div>
-          ))}
+          )}
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
+            <div role="status" style={{ flex: 1, fontSize: 10.5, lineHeight: 1.45, color: status.failed && !status.busy ? C.warn : "var(--text3)" }}>
+              {status.busy ? "Checking for new NAVs…" : status.failed ? "Couldn't refresh everything. Showing the last loaded values where available." : status.at ? `Last checked ${new Date(status.at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}` : loading ? "Loading NAV histories…" : ""}
+            </div>
+            <button className="chip chip-sm" onClick={refresh} disabled={status.busy}>↻ Refresh</button>
+          </div>
+          {holdings.length > 1 && (
+            <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 8, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 10.5, color: "var(--text3)" }}>Sort</span>
+              {[["value", "Value"], ["day", "NAV change"], ["gain", "Total gain %"]].map(([k, label]) => <button key={k} className="chip chip-sm" aria-pressed={sort === k} onClick={() => setSort(k)}>{label}</button>)}
+            </div>
+          )}
+          {sortRows(rows, sort).map(({ h, f, e, move }) => {
+            const ok = e && !e.error, open = openId === h.id, gain = ok ? e.value - e.invested : 0;
+            const fresh = ok && e.date >= newest;
+            const line = { display: "flex", justifyContent: "space-between", gap: 8, fontSize: 11, marginTop: 4 };
+            return (
+              <div key={h.id} style={{ border: "1px solid var(--border)", borderRadius: 10, marginBottom: 8, padding: "9px 10px" }}>
+                <button aria-expanded={open} onClick={() => { setOpenId(open ? null : h.id); setEditId(null); }} style={{ display: "block", width: "100%", textAlign: "left", background: "none", border: "none", padding: 0, color: "var(--text)", cursor: "pointer", font: "inherit" }}>
+                  <span style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "flex-start" }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 600, minWidth: 0, lineHeight: 1.35 }}>{h.name}</span>
+                    <span style={{ fontFamily: "var(--mono)", fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}>{ok ? formatINR(Math.round(e.value)) : f?.error ? "—" : "…"} <span aria-hidden="true" style={{ color: "var(--text3)", fontSize: 10 }}>{open ? "▲" : "▼"}</span></span>
+                  </span>
+                  {ok && <>
+                    <span style={line}>
+                      <span style={{ color: "var(--text2)" }}>NAV ₹{e.nav.toFixed(2)} · {mqFmtDate(e.date)} <span style={{ color: fresh ? C.pos : C.warn, fontWeight: 700 }}>{fresh ? "● Latest" : "○ Older"}</span></span>
+                    </span>
+                    <span style={line}>
+                      <span style={{ color: "var(--text3)" }}>NAV change <span style={{ color: pctCol(move.pct) }}>{move.pct == null ? "—" : `${signed(e.dayChg)} (${pctTxt(move.pct, 2)})`}</span></span>
+                      <span style={{ color: "var(--text3)", whiteSpace: "nowrap" }}>Gain <span style={{ color: e.invested ? pctCol(gain) : "var(--text3)" }}>{e.invested ? pctTxt((gain / e.invested) * 100) : "—"}</span></span>
+                    </span>
+                  </>}
+                </button>
+                {(e?.error || f?.error) && <div style={{ fontSize: 11, color: C.warn, marginTop: 4 }}>{e?.error || f.error}</div>}
+                {(open || e?.error || f?.error) && (
+                  <div style={{ borderTop: "1px solid var(--border)", marginTop: 8, paddingTop: 6 }}>
+                    {ok && <div style={{ fontSize: 11.5, lineHeight: 1.7, color: "var(--text2)" }}>
+                      <div>Units {e.units.toLocaleString("en-IN", { maximumFractionDigits: 3 })} · Invested {formatINR(Math.round(e.invested))}</div>
+                      <div>Total gain <span style={{ color: pctCol(gain) }}>{e.invested ? signed(gain) : "—"}</span>{e.xirr != null ? ` · XIRR ${pctTxt(e.xirr)}` : ""}</div>
+                      {move.prevDate && <div>NAV change is since {mqFmtDate(move.prevDate)}</div>}
+                    </div>}
+                    <div style={{ fontSize: 11, color: "var(--text3)", marginTop: 2 }}>{h.kind === "sip" ? `SIP ₹${(+h.amount).toLocaleString("en-IN")}/mo since ${mqFmtDate(h.date)} ${h.date.slice(0, 4)}` : h.kind === "lump" ? `Lump sum ₹${(+h.amount).toLocaleString("en-IN")} on ${mqFmtDate(h.date)} ${h.date.slice(0, 4)}` : "Added as units"}</div>
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <button className="chip chip-sm" onClick={() => onOpenFund(h.code)}>Chart & fund page</button>
+                      <button className="chip chip-sm" onClick={() => { setOpenId(h.id); setEditId(editId === h.id ? null : h.id); }}>{editId === h.id ? "Close edit" : "Edit holding"}</button>
+                    </div>
+                    {editId === h.id && <MfHoldingForm list={list} initial={h} onSave={(nh) => { save(holdings.map(x => (x.id === h.id ? { ...nh, id: h.id } : x))); setEditId(null); }}
+                      onDelete={() => { if (confirm(`Remove ${h.name} from your portfolio?`)) { save(holdings.filter(x => x.id !== h.id)); setEditId(null); } }} />}
+                  </div>
+                )}
+              </div>
+            );
+          })}
           {ready.length > 0 && <MfAllocation ready={ready} catOf={catOf} houseOf={houseOf} total={tot.value} />}
           {ready.length > 1 && <MfOverlap ready={ready} catOf={catOf} />}
         </>
