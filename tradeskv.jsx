@@ -14,6 +14,7 @@ import { StyleScoreboard, NiftyMovers, MarketMap, IndexWatch, HighClub, SignalCa
 import { MyIdeasPage, TodayIdeasCard, MorningIdeas } from "./features-ideas.jsx";
 import { morningLines, heatPct, HEAT_LIMIT } from "./lib/morning.js";
 import { openRisk, tradeR } from "./lib/risk.js";
+import { parseFundPaste, mergeImport } from "./lib/fundImport.js";
 import { FundFacts, TerTag, CategoryFlows, RiskReturnMap, IpoSubscription, WatchIndex, YourAnnouncements } from "./features-invest.jsx";
 // ─── THEME & CONSTANTS ───────────────────────────────────────────────────────
 // Light/dark: accents are picked per theme for contrast (vivid on dark, deeper on light).
@@ -7496,6 +7497,7 @@ function MfPortfolio({ list, onOpenFund }) {
   const [holdings, save] = useMfHoldings();
   const [full, setFull] = useState({});
   const [adding, setAdding] = useState(false);
+  const [pasting, setPasting] = useState(false);
   const [editId, setEditId] = useState(null);
   useEffect(() => {
     let alive = true;
@@ -7516,8 +7518,12 @@ function MfPortfolio({ list, onOpenFund }) {
     <div className="card" style={{ marginBottom: 12, paddingTop: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
         <div className="label">My fund portfolio</div>
-        <button className="chip chip-sm" onClick={() => { setAdding(v => !v); setEditId(null); }}>{adding ? "Close" : "+ Add holding"}</button>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button className="chip chip-sm" onClick={() => { setPasting(v => !v); setAdding(false); setEditId(null); }}>{pasting ? "Close" : "Paste import"}</button>
+          <button className="chip chip-sm" onClick={() => { setAdding(v => !v); setPasting(false); setEditId(null); }}>{adding ? "Close" : "+ Add holding"}</button>
+        </div>
       </div>
+      {pasting && <MfPasteImport list={list} holdings={holdings} onSave={(next) => { save(next); setPasting(false); }} />}
       {adding && <MfHoldingForm list={list} onSave={(h) => { save([...holdings, h]); setAdding(false); }} />}
       {!holdings.length && !adding && <div style={{ fontSize: 12, color: "var(--text3)", padding: "8px 0", lineHeight: 1.5 }}>Add the funds you own — units from your statement, a lump sum, or a monthly SIP — to see their value, returns, mix and overlap. Saved and backed up like your trades.</div>}
       {holdings.length > 0 && (
@@ -7550,6 +7556,30 @@ function MfPortfolio({ list, onOpenFund }) {
           {ready.length > 1 && <MfOverlap ready={ready} catOf={catOf} />}
         </>
       )}
+    </div>
+  );
+}
+
+function MfPasteImport({ list, holdings, onSave }) {
+  const [text, setText] = useState("");
+  const rows = list ? parseFundPaste(text, list.funds) : [];
+  const good = rows.filter(r => !r.error), bad = rows.length - good.length;
+  const replaced = holdings.filter(h => good.some(r => r.code === h.code)).length;
+  const sum = (k) => good.reduce((a, r) => a + r[k], 0);
+  return (
+    <div style={{ border: "1px dashed var(--border2)", borderRadius: 10, padding: 10, margin: "8px 0", display: "grid", gap: 8 }}>
+      <div style={{ fontSize: 11, color: "var(--text2)", lineHeight: 1.45 }}>One fund per line: <b>name | invested | current value</b>. Amounts like 104161, 9.61k or 1.03L work.</div>
+      <textarea value={text} onChange={e => setText(e.target.value)} rows={8} aria-label="Paste your funds" placeholder="Parag Parikh Flexi Cap | 50000 | 52000" style={{ width: "100%", fontSize: 12 }} />
+      {!list && <div style={{ fontSize: 11, color: "var(--text3)" }}>Loading the fund list…</div>}
+      {rows.map((r, i) => (
+        <div key={i} style={{ fontSize: 11, lineHeight: 1.4, color: r.error ? C.warn : "var(--text2)" }}>
+          {r.error ? `✗ ${r.line} (${r.error})` : `✓ ${r.name} · ${r.units.toLocaleString("en-IN")} units · NAV ${mqFmtDate(r.navDate)}`}
+        </div>
+      ))}
+      {good.length > 0 && <div style={{ fontSize: 12, fontWeight: 600 }}>Invested {formatINR(Math.round(sum("invested")))} · Current {formatINR(Math.round(sum("current")))}</div>}
+      <div style={{ fontSize: 10, color: "var(--text3)", lineHeight: 1.45 }}>Direct-Growth plans only. Units are estimates (current value ÷ latest NAV), so edit them from your statement for exact figures.{replaced > 0 ? ` ${replaced} existing ${replaced > 1 ? "entries" : "entry"} for these funds will be replaced.` : ""}</div>
+      <button className="btn-primary" disabled={!good.length || bad > 0} style={{ padding: "10px", fontSize: 13, opacity: good.length && !bad ? 1 : 0.5 }}
+        onClick={() => onSave(mergeImport(holdings, rows))}>{bad ? `Fix ${bad} line${bad > 1 ? "s" : ""} first` : `Import ${good.length} fund${good.length === 1 ? "" : "s"}`}</button>
     </div>
   );
 }
