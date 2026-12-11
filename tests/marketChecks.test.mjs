@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   previousSessionClose, quoteIssues, parseIndexCloseCsv, parseBhavFullCsv, parseAllIndices,
-  reconcileIndex, verifyAgainstBhav, isPlaceholderSymbol, recentWeekdays, parseNseDate, istDay,
+  reconcileIndex, verifyAgainstBhav, isPlaceholderSymbol, recentWeekdays, parseNseDate, istDay, auditCandidateDays,
 } from "../lib/marketChecks.js";
 import { alignByDate, applyNseCloses, computeFromAligned, signalOnDate, computeFollowThrough, backtestSignal } from "../marketQuadrant.js";
 
@@ -158,6 +158,17 @@ test("weekday helper skips weekends", () => {
   const days = recentWeekdays(Date.parse("2026-11-16T06:00:00Z"), 3); // Monday
   assert.deepEqual(days, ["2026-11-16", "2026-11-13", "2026-11-12"]);
   assert.equal(istDay(ist("2026-11-12T23:59:00")), "2026-11-12");
+});
+
+test("nightly audit picks the last finished session, even when GitHub starts the run late", () => {
+  // Wed 10 Dec 2026, 11:50 IST — run started during the session: audit Tuesday, not today's live market
+  assert.equal(auditCandidateDays(Date.parse("2026-12-10T11:50:00+05:30"))[0], "2026-12-09");
+  // Same day after NSE publishes (19:15 IST): today is audited
+  assert.equal(auditCandidateDays(Date.parse("2026-12-10T19:15:00+05:30"))[0], "2026-12-10");
+  // Early Tuesday morning (07:28 IST): Monday's files
+  assert.equal(auditCandidateDays(Date.parse("2026-12-09T07:28:00+05:30"))[0], "2026-12-08");
+  // Saturday 04:54 IST: Friday — never the weekend day itself
+  assert.deepEqual(auditCandidateDays(Date.parse("2026-12-05T04:54:00+05:30"), 3), ["2026-12-04", "2026-12-03", "2026-12-02"]);
 });
 
 test("signal on a holiday is the previous session's signal", () => {
