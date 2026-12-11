@@ -13,13 +13,14 @@
 //   4. Index list    — app /nifty500.json vs NSE's current Nifty 500 constituents
 import fs from "node:fs";
 import {
-  parseIndexCloseCsv, parseBhavFullCsv, nseFileDate, istParts, isPlaceholderSymbol, INDEX_KEYS, recentWeekdays,
+  parseIndexCloseCsv, parseBhavFullCsv, nseFileDate, istParts, istDay, isPlaceholderSymbol, INDEX_KEYS, auditCandidateDays,
 } from "../lib/marketChecks.js";
 import { alignByDate, applyNseCloses, computeFromAligned } from "../marketQuadrant.js";
 
 const APP = (process.env.APP_URL || "https://guardian-swart-theta.vercel.app").replace(/\/$/, "");
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
-let DAY = process.env.AUDIT_DATE || istParts().day;
+const NOW = istParts();
+let DAY = process.env.AUDIT_DATE || NOW.day;
 
 const failures = [], warnings = [], notes = [];
 const fail = (m) => { failures.push(m); console.log("FAIL  " + m); };
@@ -33,7 +34,8 @@ async function get(url, { json = false, timeout = 20000, retries = 2 } = {}) {
     try {
       const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": UA, Accept: json ? "application/json" : "*/*", Referer: "https://www.nseindia.com/" } });
       if (r.status === 404) return { status: 404 };
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      // keep the real status on the last try: NSE answers a file it hasn't published with 403
+      if (!r.ok) { if (a === retries) return { status: r.status, error: `HTTP ${r.status}` }; throw new Error(`HTTP ${r.status}`); }
       return { status: 200, body: json ? await r.json() : await r.text() };
     } catch (e) {
       if (a === retries) return { status: 0, error: e.message };
@@ -44,30 +46,39 @@ async function get(url, { json = false, timeout = 20000, retries = 2 } = {}) {
 const pctDiff = (a, b) => Math.abs(a / b - 1) * 100;
 
 async function main() {
-  console.log(`Auditing ${APP} (requested session ${DAY})\n`);
+  const hhmm = `${String(Math.floor(NOW.mins / 60)).padStart(2, "0")}:${String(NOW.mins % 60).padStart(2, "0")}`;
+  console.log(`Auditing ${APP} (run started ${NOW.day} ${hhmm} IST${process.env.AUDIT_DATE ? `, session ${DAY} requested` : ""})\n`);
 
-  // ── NSE truth ── (no date given and nothing for today → audit the latest session)
-  let idxFile = await get(`https://nsearchives.nseindia.com/content/indices/ind_close_all_${nseFileDate(DAY)}.csv`);
-  // NSE answers a file that isn't published yet with 404 or 403 — fall back to the latest session that exists
+  // ── NSE truth ──
+  // GitHub often starts scheduled runs hours late (the next morning, or during the next session).
+  // So with no date given, audit the latest FINISHED session whose NSE file exists — never a live one.
   const missing = (st) => st === 404 || st === 403;
-  if (missing(idxFile.status) && !process.env.AUDIT_DATE) {
-    for (const d of recentWeekdays(Date.now() - 86400000, 6)) {
-      const r = await get(`https://nsearchives.nseindia.com/content/indices/ind_close_all_${nseFileDate(d)}.csv`);
-      if (r.status === 200) { note(`No NSE file for ${DAY}; auditing the latest session, ${d}`); DAY = d; idxFile = r; break; }
+  const loadIdx = async (d) => {
+    const r = await get(`https://nsearchives.nseindia.com/content/indices/ind_close_all_${nseFileDate(d)}.csv`);
+    if (r.status !== 200) return r;
+    const parsed = parseIndexCloseCsv(r.body);
+    return parsed ? { status: 200, parsed } : { status: 422, error: "file could not be parsed" };
+  };
+  let idxFile;
+  if (process.env.AUDIT_DATE) idxFile = await loadIdx(DAY);
+  else {
+    const tried = [];
+    for (const d of auditCandidateDays()) {
+      const r = await loadIdx(d);
+      if (r.status === 200) { idxFile = r; DAY = d; break; }
+      tried.push(`${d}: ${r.error || "HTTP " + r.status}`);
+      // NSE answers an unpublished file (holiday, not out yet) with 404/403, or now and then a page that
+      // isn't the CSV — try the session before. A network failure means NSE is unreachable: stop.
+      if (!missing(r.status) && r.status !== 422) { idxFile = r; break; }
     }
+    if (!idxFile) { fail(`No NSE index close file for any of the last weekdays (${tried.join("; ")}) — nothing could be audited`); return; }
+    if (idxFile.status === 200) note(`Auditing the latest finished NSE session, ${DAY}${tried.length ? ` (none yet for ${tried.map((t) => t.slice(0, 10)).join(", ")})` : ""}`);
   }
-  if (missing(idxFile.status)) {
-    const { dow, mins } = istParts();
-    const msg = `NSE has no index close file for ${DAY} (weekend, holiday, or not published yet) — nothing to audit.`;
-    if (dow >= 1 && dow <= 5 && mins > 20 * 60 && !process.env.AUDIT_DATE) warn(msg + " If today was a trading day, NSE is late.");
-    else note(msg);
-    return;
-  }
-  if (idxFile.status !== 200) { fail(`Could not download NSE index close file: ${idxFile.error || "HTTP " + idxFile.status}`); return; }
-  const nseIdx = parseIndexCloseCsv(idxFile.body);
+  if (missing(idxFile.status)) { note(`NSE has no index close file for ${DAY} (weekend, holiday, or not published yet) — nothing to audit.`); return; }
+  if (idxFile.status !== 200) { fail(`Could not get NSE index close file for ${DAY}: ${idxFile.error || "HTTP " + idxFile.status}`); return; }
+  const nseIdx = idxFile.parsed;
   const bhavRes = await get(`https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${nseFileDate(DAY)}.csv`, { timeout: 60000 });
   const bhav = bhavRes.status === 200 ? parseBhavFullCsv(bhavRes.body) : null;
-  if (!nseIdx) { fail("NSE index close file could not be parsed"); return; }
   if (!bhav) fail(`NSE bhavcopy for ${DAY} unavailable (${bhavRes.status || bhavRes.error}) — stock checks skipped`);
 
   // ── 1. Index closes ──
@@ -80,7 +91,15 @@ async function main() {
     if (q.status !== 200) fail(`${k.nseFile}: app /api/quote failed (${q.status || q.error})`);
     else {
       const p = q.body;
-      if (pctDiff(p.price, truth.close) > 0.05) fail(`${k.nseFile}: app quote price ${p.price} ≠ NSE close ${truth.close}`);
+      const qDay = p.asOf ? istDay(Date.parse(p.asOf) / 1000) : null;
+      if (qDay && qDay > DAY) {
+        // The app already shows a later session (this run started late, during or after it):
+        // its live price can't equal DAY's close, but its previous close must — if DAY is the session just before.
+        const prevWeekday = auditCandidateDays(Date.parse(`${qDay}T23:00:00+05:30`), 2)[1];
+        if (prevWeekday !== DAY) warn(`${k.nseFile}: app shows the ${qDay} session; NSE's latest file is ${DAY}, so its close can't be compared (holiday or NSE late)`);
+        else if (p.prevClose == null || pctDiff(p.prevClose, truth.close) > 0.05) fail(`${k.nseFile}: app quote's previous close ${p.prevClose} ≠ NSE close ${truth.close} for ${DAY}`);
+        else note(`${k.nseFile}: app shows the ${qDay} session; its previous close ${p.prevClose} matches NSE's ${DAY} close`);
+      } else if (pctDiff(p.price, truth.close) > 0.05) fail(`${k.nseFile}: app quote price ${p.price} ≠ NSE close ${truth.close}`);
       else if (p.changePct == null || Math.abs(p.changePct - truth.changePct) > 0.02) fail(`${k.nseFile}: app quote change ${p.changePct}% ≠ NSE ${truth.changePct}%`);
       else note(`${k.nseFile}: app quote ${p.price} (${p.changePct.toFixed(2)}%) matches NSE`);
     }
@@ -126,6 +145,10 @@ async function main() {
       }
     }
   }
+  // Bars after the audited session (today's live bar when the run started late) aren't part of it
+  let later = 0;
+  for (const byDay of Object.values(allData)) for (const d of Object.keys(byDay)) if (d > DAY) { delete byDay[d]; later++; }
+  if (later) note(`Left out ${later} price bars dated after ${DAY} (a later session the app already shows)`);
   const got = tickers.filter((t) => allData[t]).length;
   if (got < tickers.length * 0.95) fail(`Only ${got}/${tickers.length} stocks returned by app /api/spark`);
   let compared = 0; const wrong = [], missingToday = [];

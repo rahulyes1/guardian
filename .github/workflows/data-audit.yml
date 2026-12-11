@@ -5,6 +5,8 @@ name: Nightly QUAD + data audit (app vs NSE)
 #   2. compute the Market Quadrant, verify it against NSE's bhavcopy, publish it to Supabase
 #   3. audit everything the live app shows against NSE's files
 # A failing run means something the app shows doesn't match NSE — GitHub emails the repo owner.
+# GitHub can start a scheduled run hours late. The audit then checks the last FINISHED session
+# (never the live market), so a late start no longer causes a false failure.
 #
 # Publishing needs two repository secrets (Settings → Secrets and variables → Actions):
 #   SUPABASE_URL              https://<project>.supabase.co
@@ -13,6 +15,8 @@ on:
   schedule:
     - cron: "45 13 * * 1-5"   # 19:15 IST, Mon–Fri
     - cron: "30 16 * * 1-5"   # 22:00 IST retry, in case NSE published late
+    - cron: "30 2 * * 2-6"    # 08:00 IST next morning — GitHub often starts or skips the evening runs late;
+                              # this extra pre-market run publishes the last session if they missed it
   workflow_dispatch:
     inputs:
       audit_date:
